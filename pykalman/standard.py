@@ -184,6 +184,52 @@ def _loglikelihoods(
     return loglikelihoods
 
 
+def _symmetrize(covariance):
+    """Return the symmetric part of a covariance matrix.
+
+    Covariance matrices are symmetric by construction, but the floating
+    point evaluation of a covariance update can leave differences at
+    roundoff scale between a matrix and its transpose.  Keeping only the
+    symmetric part prevents those asymmetries from corrupting later
+    eigendecompositions, square roots, or solves.
+    """
+    return 0.5 * (covariance + covariance.T)
+
+
+def _symmetric_positive_semidefinite(covariance):
+    """Symmetrize a covariance and project it onto the PSD cone.
+
+    A mathematically valid covariance update is symmetric and positive
+    semidefinite, but roundoff in its evaluation can produce eigenvalues
+    at machine precision below zero (especially for nearly correlated
+    sensors or very informative observations).  Clipping those negative
+    eigenvalues to zero reconstructs the nearest positive-semidefinite
+    matrix and keeps subsequent Cholesky, eigendecomposition, and
+    smoothing steps well-defined.  Genuine small positive uncertainties
+    are left untouched.
+    """
+    covariance = _symmetrize(covariance)
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    if eigenvalues[0] < 0.0:
+        eigenvalues = np.maximum(eigenvalues, 0.0)
+        covariance = (eigenvectors * eigenvalues) @ eigenvectors.T
+        covariance = _symmetrize(covariance)
+
+        # Reconstruction itself is evaluated in floating point, so a
+        # machine-precision negative eigenvalue can remain.  Lift the
+        # spectrum by the smallest diagonal correction that removes it.
+        min_eigenvalue = np.linalg.eigvalsh(covariance)[0]
+        if min_eigenvalue < 0.0:
+            floor = -min_eigenvalue + np.finfo(covariance.dtype).eps * max(
+                1.0, float(eigenvalues[-1])
+            )
+            covariance = covariance + floor * np.eye(
+                covariance.shape[0], dtype=covariance.dtype
+            )
+            covariance = _symmetrize(covariance)
+    return covariance
+
+
 def _filter_predict(
     transition_matrix,
     transition_covariance,
@@ -222,8 +268,11 @@ def _filter_predict(
     predicted_state_mean = (
         np.dot(transition_matrix, current_state_mean) + transition_offset
     )
-    predicted_state_covariance = (
-        np.dot(transition_matrix, np.dot(current_state_covariance, transition_matrix.T))
+    predicted_state_covariance = _symmetrize(
+        np.dot(
+            transition_matrix,
+            np.dot(current_state_covariance, transition_matrix.T),
+        )
         + transition_covariance
     )
 
@@ -292,8 +341,31 @@ def _filter_correct(
         corrected_state_mean = predicted_state_mean + np.dot(
             kalman_gain, observation - predicted_observation_mean
         )
-        corrected_state_covariance = predicted_state_covariance - np.dot(
-            kalman_gain, np.dot(observation_matrix, predicted_state_covariance)
+
+        # Use the Joseph stabilized form of the covariance update:
+        #
+        #     P_post = (I - K C) P_pred (I - K C)^T + K R K^T
+        #
+        # The textbook subtraction P_pred - K C P_pred cancels two nearly
+        # equal large quantities whenever the prior uncertainty is much
+        # larger than the observation noise.  That cancellation can erase
+        # the small but resolvable posterior variance (even reduce it to
+        # exactly zero) or leave an asymmetric, non-positive-semidefinite
+        # matrix.  The Joseph form is a sum of two covariance-shaped terms
+        # and evaluates the residual uncertainty without that cancellation.
+        state_update = np.eye(
+            predicted_state_covariance.shape[0],
+            dtype=predicted_state_covariance.dtype,
+        ) - np.dot(kalman_gain, observation_matrix)
+        corrected_state_covariance = np.dot(
+            state_update,
+            np.dot(predicted_state_covariance, state_update.T),
+        ) + np.dot(
+            kalman_gain,
+            np.dot(observation_covariance, kalman_gain.T),
+        )
+        corrected_state_covariance = _symmetric_positive_semidefinite(
+            corrected_state_covariance
         )
     else:
         n_dim_state = predicted_state_covariance.shape[0]
@@ -474,12 +546,15 @@ def _smooth_update(
     smoothed_state_mean = filtered_state_mean + np.dot(
         kalman_smoothing_gain, next_smoothed_state_mean - predicted_state_mean
     )
-    smoothed_state_covariance = filtered_state_covariance + np.dot(
-        kalman_smoothing_gain,
-        np.dot(
-            (next_smoothed_state_covariance - predicted_state_covariance),
-            kalman_smoothing_gain.T,
-        ),
+    smoothed_state_covariance = _symmetric_positive_semidefinite(
+        filtered_state_covariance
+        + np.dot(
+            kalman_smoothing_gain,
+            np.dot(
+                (next_smoothed_state_covariance - predicted_state_covariance),
+                kalman_smoothing_gain.T,
+            ),
+        )
     )
 
     return (smoothed_state_mean, smoothed_state_covariance, kalman_smoothing_gain)
@@ -1641,8 +1716,18 @@ class KalmanFilter:
         )
 
     def _parse_observations(self, obs):
-        """Safely convert observations to their expected format."""
+        """Safely convert observations to their expected format.
+
+        A one-dimensional sequence such as ``[z_0, z_1, ...]`` is a time
+        series of scalar observations and is oriented as
+        ``[n_timesteps, n_dim_obs]`` by transposing the at-least-two-
+        dimensional result.  An explicitly two-dimensional input is
+        already in ``[n_timesteps, n_dim_obs]`` order, so a single
+        timestep with several sensors (shape ``(1, n_dim_obs)``) is not
+        transposed.
+        """
+        is_one_dimensional = np.asarray(obs).ndim == 1
         obs = np.ma.atleast_2d(obs)
-        if obs.shape[0] == 1 and obs.shape[1] > 1:
+        if is_one_dimensional and obs.shape[0] == 1 and obs.shape[1] > 1:
             obs = obs.T
         return obs

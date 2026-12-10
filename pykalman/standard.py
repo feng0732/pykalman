@@ -120,6 +120,35 @@ def _last_dims(X, t, ndims=2):
         )
 
 
+def _observed_indices(observation):
+    """Return the indices of the components that are actually observed.
+
+    A single time step may contain readings from only a subset of the
+    sensors.  A component is considered missing when `observation` is a
+    masked array whose mask entry for that component is set, or when the
+    component's value is NaN.  The Kalman update is then performed with
+    exactly the returned components, so the valid readings influence the
+    state just as they would in a model containing only those sensors.
+
+    Parameters
+    ----------
+    observation : [n_dim_obs] array or masked array
+        observation at a single time step
+
+    Returns
+    -------
+    observed_indices : [n_observed] integer array
+        indices of the components with valid (non-missing, non-NaN)
+        readings, in increasing order
+    """
+    observation = np.ma.asarray(observation)
+    missing = np.ma.getmaskarray(observation).astype(bool, copy=True)
+    data = np.asarray(observation)
+    if np.issubdtype(data.dtype, np.floating):
+        missing = missing | np.isnan(data)
+    return np.flatnonzero(~missing)
+
+
 def _loglikelihoods(
     observation_matrices,
     observation_offsets,
@@ -145,9 +174,12 @@ def _loglikelihoods(
     predicted_state_covariances : [n_timesteps, n_dim_state, n_dim_state] array
         covariance of state at time t given observations from times
         [0...t-1] for t in [0...n_timesteps-1]
-    observations : [n_dim_obs] array
-        All observations.  If `observations[t]` is a masked array and any of
-        its values are masked, the observation will be ignored.
+    observations : [n_timesteps, n_dim_obs] array
+        All observations.  If `observations[t]` is a masked array, its masked
+        components (and any NaN components) are treated as missing sensors;
+        the likelihood at time t is the density of the remaining valid
+        readings under the corresponding sub-model.  A frame whose components
+        are all missing contributes zero log-likelihood.
 
     Returns
     -------
@@ -159,28 +191,49 @@ def _loglikelihoods(
     loglikelihoods = np.zeros(n_timesteps)
     for t in range(n_timesteps):
         observation = observations[t]
-        if not np.any(np.ma.getmask(observation)):
-            observation_matrix = _last_dims(observation_matrices, t)
-            observation_offset = _last_dims(observation_offsets, t, ndims=1)
-            predicted_state_mean = _last_dims(predicted_state_means, t, ndims=1)
-            predicted_state_covariance = _last_dims(predicted_state_covariances, t)
+        observed_indices = _observed_indices(observation)
+        if observed_indices.size == 0:
+            # entire frame missing: it contributes no observation likelihood
+            continue
 
-            predicted_observation_mean = (
-                np.dot(observation_matrix, predicted_state_mean) + observation_offset
+        observation_matrix = _last_dims(observation_matrices, t)
+        observation_offset = _last_dims(observation_offsets, t, ndims=1)
+        observation_covariance_t = _last_dims(observation_covariance, t)
+        predicted_state_mean = _last_dims(predicted_state_means, t, ndims=1)
+        predicted_state_covariance = _last_dims(predicted_state_covariances, t)
+
+        if observed_indices.size == observation_matrix.shape[0]:
+            # every sensor reported a valid reading: keep the original path
+            observed_observation = observation
+            observed_matrix = observation_matrix
+            observed_offset = observation_offset
+            observed_covariance = observation_covariance_t
+        else:
+            # only a subset of sensors is available: restrict the observation
+            # model to exactly those components
+            observed_observation = np.asarray(observation)[observed_indices]
+            observed_matrix = observation_matrix[observed_indices]
+            observed_offset = np.asarray(observation_offset)[observed_indices]
+            observed_covariance = observation_covariance_t[
+                np.ix_(observed_indices, observed_indices)
+            ]
+
+        predicted_observation_mean = (
+            np.dot(observed_matrix, predicted_state_mean) + observed_offset
+        )
+        predicted_observation_covariance = (
+            np.dot(
+                observed_matrix,
+                np.dot(predicted_state_covariance, observed_matrix.T),
             )
-            predicted_observation_covariance = (
-                np.dot(
-                    observation_matrix,
-                    np.dot(predicted_state_covariance, observation_matrix.T),
-                )
-                + observation_covariance
-            )
-            lmnd_arr = log_multivariate_normal_density(
-                observation[np.newaxis, :],
-                predicted_observation_mean[np.newaxis, :],
-                predicted_observation_covariance[np.newaxis, :, :],
-            )
-            loglikelihoods[t] = lmnd_arr[0, 0]
+            + observed_covariance
+        )
+        lmnd_arr = log_multivariate_normal_density(
+            observed_observation[np.newaxis, :],
+            predicted_observation_mean[np.newaxis, :],
+            predicted_observation_covariance[np.newaxis, :, :],
+        )
+        loglikelihoods[t] = lmnd_arr[0, 0]
     return loglikelihoods
 
 
@@ -258,13 +311,18 @@ def _filter_correct(
         covariance of state at time t given observations from times
         [0...t-1]
     observation : [n_dim_obs] array
-        observation at time t.  If `observation` is a masked array and any of
-        its values are masked, the observation will be ignored.
+        observation at time t.  Components whose mask entry is set or whose
+        value is NaN are treated as missing.  If only some components are
+        missing, the Kalman update uses exactly the remaining components
+        (equivalent to running the update with an observation model
+        containing only those sensors); if all components are missing, the
+        state is left at its predicted value.
 
     Returns
     -------
     kalman_gain : [n_dim_state, n_dim_obs] array
-        Kalman gain matrix for time t
+        Kalman gain matrix for time t.  Columns corresponding to missing
+        observation components are zero.
     corrected_state_mean : [n_dim_state] array
         mean of state at time t given observations from times
         [0...t]
@@ -272,36 +330,75 @@ def _filter_correct(
         covariance of state at time t given observations from times
         [0...t]
     """
-    if not np.any(np.ma.getmask(observation)):
-        predicted_observation_mean = (
-            np.dot(observation_matrix, predicted_state_mean) + observation_offset
-        )
-        predicted_observation_covariance = (
-            np.dot(
-                observation_matrix,
-                np.dot(predicted_state_covariance, observation_matrix.T),
-            )
-            + observation_covariance
-        )
+    n_dim_state = predicted_state_covariance.shape[0]
+    n_dim_obs = observation_matrix.shape[0]
+    kalman_gain = np.zeros((n_dim_state, n_dim_obs))
 
-        kalman_gain = np.dot(
-            predicted_state_covariance,
-            np.dot(observation_matrix.T, linalg.pinv(predicted_observation_covariance)),
-        )
+    observed_indices = _observed_indices(observation)
 
-        corrected_state_mean = predicted_state_mean + np.dot(
-            kalman_gain, observation - predicted_observation_mean
-        )
-        corrected_state_covariance = predicted_state_covariance - np.dot(
-            kalman_gain, np.dot(observation_matrix, predicted_state_covariance)
-        )
-    else:
-        n_dim_state = predicted_state_covariance.shape[0]
-        n_dim_obs = observation_matrix.shape[0]
-        kalman_gain = np.zeros((n_dim_state, n_dim_obs))
-
+    if observed_indices.size == 0:
+        # the entire frame is missing: prediction only
         corrected_state_mean = predicted_state_mean
         corrected_state_covariance = predicted_state_covariance
+        return (kalman_gain, corrected_state_mean, corrected_state_covariance)
+
+    if observed_indices.size == n_dim_obs:
+        # every sensor reported a valid reading: run the original update on
+        # the full observation model, unchanged
+        observed_observation = observation
+        observed_matrix = observation_matrix
+        observed_covariance = observation_covariance
+        observed_offset = observation_offset
+    else:
+        # partial frame: restrict the observation model to the sensors that
+        # actually reported and apply the identical Kalman update to it
+        observed_observation = np.asarray(observation)[observed_indices]
+        observed_matrix = observation_matrix[observed_indices]
+        observed_covariance = np.asarray(observation_covariance)
+        if observed_covariance.ndim == 0:
+            observed_covariance = np.broadcast_to(
+                observed_covariance, (n_dim_obs, n_dim_obs)
+            )
+        observed_covariance = observed_covariance[
+            np.ix_(observed_indices, observed_indices)
+        ]
+        observed_offset = np.asarray(observation_offset)
+        if observed_offset.ndim == 0:
+            observed_offset = np.broadcast_to(observed_offset, (n_dim_obs,))
+        observed_offset = observed_offset[observed_indices]
+
+    predicted_observation_mean = (
+        np.dot(observed_matrix, predicted_state_mean) + observed_offset
+    )
+    predicted_observation_covariance = (
+        np.dot(
+            observed_matrix,
+            np.dot(predicted_state_covariance, observed_matrix.T),
+        )
+        + observed_covariance
+    )
+
+    reduced_kalman_gain = np.dot(
+        predicted_state_covariance,
+        np.dot(
+            observed_matrix.T,
+            linalg.pinv(predicted_observation_covariance),
+        ),
+    )
+
+    corrected_state_mean = predicted_state_mean + np.dot(
+        reduced_kalman_gain,
+        observed_observation - predicted_observation_mean,
+    )
+    corrected_state_covariance = predicted_state_covariance - np.dot(
+        reduced_kalman_gain,
+        np.dot(observed_matrix, predicted_state_covariance),
+    )
+
+    if observed_indices.size == n_dim_obs:
+        kalman_gain = reduced_kalman_gain
+    else:
+        kalman_gain[:, observed_indices] = reduced_kalman_gain
 
     return (kalman_gain, corrected_state_mean, corrected_state_covariance)
 
@@ -347,8 +444,10 @@ def _filter(
         covariance of initial state distribution
     observations : [n_timesteps, n_dim_obs] array
         observations from times [0...n_timesteps-1].  If `observations` is a
-        masked array and any of `observations[t]` is masked, then
-        `observations[t]` will be treated as a missing observation.
+        masked array, each masked component (as well as any NaN component) of
+        `observations[t]` is treated as a missing sensor reading; the update
+        at time t uses only the valid components.  If every component of
+        `observations[t]` is missing, the time step is prediction only.
 
     Returns
     -------
@@ -1197,8 +1296,10 @@ class KalmanFilter:
         ----------
         X : [n_timesteps, n_dim_obs] array-like
             observations corresponding to times [0...n_timesteps-1].  If `X` is
-            a masked array and any of `X[t]` is masked, then `X[t]` will be
-            treated as a missing observation.
+            a masked array, each masked component (and any NaN component) of
+            `X[t]` is treated as a missing sensor reading and the update uses
+            only the remaining valid components; if all components are
+            missing, `X[t]` is a prediction-only time step.
 
         Returns
         -------
@@ -1265,10 +1366,11 @@ class KalmanFilter:
         filtered_state_covariance : [n_dim_state, n_dim_state] array
             covariance of estimate for state at time t given observations from
             times [1...t]
-        observation : [n_dim_obs] array or None
-            observation from time t+1.  If `observation` is a masked array and
-            any of `observation`'s components are masked or if `observation` is
-            None, then `observation` will be treated as a missing observation.
+        observation : [n_dim_obs] array, masked array, or None
+            observation from time t+1.  Masked or NaN components are treated
+            as missing sensor readings and the update uses only the valid
+            components; if every component is missing or `observation` is
+            None, the state is only predicted forward.
         transition_matrix : optional, [n_dim_state, n_dim_state] array
             state transition matrix from time t to t+1.  If unspecified,
             `self.transition_matrices` will be used.
@@ -1364,8 +1466,10 @@ class KalmanFilter:
         ----------
         X : [n_timesteps, n_dim_obs] array-like
             observations corresponding to times [0...n_timesteps-1].  If `X` is
-            a masked array and any of `X[t]` is masked, then `X[t]` will be
-            treated as a missing observation.
+            a masked array, each masked component (and any NaN component) of
+            `X[t]` is treated as a missing sensor reading and the update uses
+            only the remaining valid components; if all components are
+            missing, `X[t]` is a prediction-only time step.
 
         Returns
         -------
@@ -1645,4 +1749,15 @@ class KalmanFilter:
         obs = np.ma.atleast_2d(obs)
         if obs.shape[0] == 1 and obs.shape[1] > 1:
             obs = obs.T
+        # NaN entries denote readings from unavailable sensors; record them
+        # in the mask so partial frames are updated with the valid components
+        # only rather than propagating NaNs through the filter.
+        data = np.asarray(obs)
+        if np.issubdtype(data.dtype, np.floating):
+            nan_mask = np.isnan(data)
+            if np.any(nan_mask):
+                obs = np.ma.array(
+                    data,
+                    mask=np.logical_or(np.ma.getmaskarray(obs), nan_mask),
+                )
         return obs

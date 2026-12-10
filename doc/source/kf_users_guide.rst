@@ -166,6 +166,46 @@ vary with time.  In order to use this, one need only pass in an array
     >>> transition_offsets = [[-1], [0], [1], [2]]
     >>> kf = KalmanFilter(transition_offsets=transition_offsets, n_dim_obs=1)
 
+Continuing a Time-Varying Filter Across Batches
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When a time-varying model (for example one whose transition matrices were
+discretized with the interval ``dt`` between successive acquisitions) is
+filtered over the whole segment with :func:`KalmanFilter.filter`, every
+parameter slice is indexed by its global acquisition time:
+``observation_matrices[t]`` at time ``t`` and ``transition_matrices[t - 1]``
+for the transition into ``t``.  If the observations arrive in arbitrary,
+unequal batches and filtering is continued online, the same absolute indexing
+must be preserved; batch-local row numbers would otherwise duplicate or skip
+model changes at the boundaries.
+
+:func:`KalmanFilter.filter_batch` processes one batch anchored on the global
+timeline.  Pass the batch's first global index with ``start`` and thread the
+previous batch's final filtered state into the next call::
+
+    >>> means, covariances = kf.filter(measurements)          # whole segment
+    >>> head_m, head_c = kf.filter_batch(measurements[:k], start=0)
+    >>> tail_m, tail_c = kf.filter_batch(
+    ...     measurements[k:], start=k,
+    ...     initial_state_mean=head_m[-1],
+    ...     initial_state_covariance=head_c[-1],
+    ... )
+
+The convenience :func:`KalmanFilter.filter_batches` takes the list of batches
+and their starts (defaulting to a consecutive partition) and threads the state
+automatically, returning the concatenated estimates.  A single step can also
+be anchored directly with :func:`KalmanFilter.filter_update` by passing
+``time=t`` (aliases ``time_index``, ``t``, and ``step``); the loop over
+``t = 0 ... T - 1`` then reproduces :func:`KalmanFilter.filter` exactly.
+
+Missing measurements are represented by masked rows (or ``observation=None``)
+and still consume their acquisition step.  Collection interruptions with no
+row for some slots are handled by passing explicit, strictly-increasing
+``time_indices``: every transition inside a gap is applied once and the
+intervening slots are corrected as missing observations, so the model changes
+stay aligned with the correct times.  Calls that omit the time anchor keep
+the original constant-coefficient ``filter_update`` behavior unchanged.
+
 .. seealso::
 
     ``examples/standard/plot_online.py``

@@ -5,6 +5,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [Unreleased]
+
+### Added
+
+* Time-varying models can now be continued online across arbitrary,
+  unequal-length batches without re-indexing the parameter arrays by hand.
+  `KalmanFilter.filter_update` accepts a global acquisition index via `time`
+  (aliases `time_index`, `t`, `step`), selecting `observation_matrices[t]`
+  and `transition_matrices[t - 1]` from the same model used by
+  `KalmanFilter.filter`; omitting the index preserves the previous
+  constant-coefficient behavior exactly.
+* Added `KalmanFilter.filter_batch` (and the `filter_segment` alias) for
+  filtering one anchored batch with `start`/`time_indices` and a threaded
+  prior state, plus `KalmanFilter.filter_batches` for processing an ordered
+  partition with automatic state threading. Explicit `time_indices` may jump
+  across collection interruptions; every transition in a gap is applied
+  once and intervening slots are treated as missing, so model changes are
+  neither duplicated nor skipped. Batch results are numerically identical to
+  whole-segment filtering (absolute error typically zero, well below
+  `1e-10`).
+* Added `pykalman/tests/test_time_varying_online.py` covering randomized
+  unequal splits, every two-way boundary, dt-dependent interval models,
+  masked/missing observations, interruption gaps, anchor aliases, validation
+  errors, and legacy constant-coefficient compatibility.
+
 ## [v0.11.2] - 2026-01-31
 
 Maintenance and bugfix update.

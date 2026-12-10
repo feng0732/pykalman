@@ -120,6 +120,55 @@ def _last_dims(X, t, ndims=2):
         )
 
 
+def _validate_time_index(time, name="time"):
+    """Validate a single global acquisition time index.
+
+    A time index is the position of an observation inside the full
+    acquisition timeline used by :func:`_filter` (``0`` is the first
+    acquisition).  Unlike a batch-local row number, it stays fixed when a
+    sequence is split into batches.
+    """
+    if isinstance(time, (bool, np.bool_)) or not isinstance(time, (int, np.integer)):
+        raise TypeError(
+            "%s must be a non-negative integer acquisition index; got %r" % (name, time)
+        )
+    time = int(time)
+    if time < 0:
+        raise ValueError("%s must be non-negative; got %d" % (name, time))
+    return time
+
+
+def _validate_time_indices(time_indices, n_observations):
+    """Validate per-row global acquisition indices for a batch."""
+    indices = np.asarray(time_indices)
+    if not np.issubdtype(indices.dtype, np.integer):
+        raise TypeError(
+            "time_indices must be an array of integer acquisition indices; "
+            "got dtype %r" % (indices.dtype,)
+        )
+    indices = indices.reshape(-1)
+    if indices.shape[0] != n_observations:
+        raise ValueError(
+            "time_indices has %d entries but the batch contains %d observations"
+            % (indices.shape[0], n_observations)
+        )
+    if np.any(indices < 0):
+        raise ValueError("time_indices must be non-negative")
+    if indices.shape[0] > 1 and np.any(np.diff(indices) <= 0):
+        raise ValueError(
+            "time_indices must be strictly increasing so that every acquisition "
+            "time is processed at most once"
+        )
+    return indices.astype(np.intp, copy=False)
+
+
+def _masked_observation(n_dim_obs):
+    """Build a fully-masked observation standing in for a missing time step."""
+    observation = np.ma.array(np.zeros(n_dim_obs))
+    observation.mask = True
+    return observation
+
+
 def _loglikelihoods(
     observation_matrices,
     observation_offsets,
@@ -416,6 +465,134 @@ def _filter(
         filtered_state_means,
         filtered_state_covariances,
     )
+
+
+def _filter_segment(
+    transition_matrices,
+    observation_matrices,
+    transition_covariance,
+    observation_covariance,
+    transition_offsets,
+    observation_offsets,
+    initial_state_mean,
+    initial_state_covariance,
+    observations,
+    time_indices,
+    state_time=None,
+):
+    """Apply the Kalman Filter to one batch anchored on a global timeline.
+
+    This is the batched, time-index-aware counterpart of :func:`_filter`.
+    The per-step recursions are exactly the ones used by :func:`_filter`;
+    only the indexing of the time-varying parameters is anchored to the
+    global acquisition indices in `time_indices`.  Consequently processing
+    a whole timeline as arbitrary unequal batches, threading the final
+    filtered state of each batch into the next one, reproduces the output of
+    :func:`_filter` step for step.
+
+    Parameters
+    ----------
+    time_indices : [n_batch] integer array
+        Global acquisition index of every row in `observations`, strictly
+        increasing.  Consecutive indices use the transition between the two
+        slots exactly once.  A jump of more than one index (a collection
+        interruption with no row for the intermediate slots) is traversed
+        slot by slot: every transition in the gap is applied once and the
+        intermediate slots are corrected as missing observations, so no
+        model change is duplicated or skipped.
+    state_time : int, optional
+        Global time at which `initial_state_mean`/`initial_state_covariance`
+        are the current estimate.  Defaults to ``0`` when the first index is
+        ``0`` (the supplied state is the time-0 prior corrected directly) and
+        to ``time_indices[0] - 1`` otherwise (the last filtered state of the
+        preceding slot/batch).
+
+    Returns
+    -------
+    filtered_state_means : [n_batch, n_dim_state]
+        Filtered means aligned with the rows of `observations`.
+    filtered_state_covariances : [n_batch, n_dim_state, n_dim_state]
+        Filtered covariances aligned with the rows of `observations`.
+    """
+    n_timesteps = observations.shape[0]
+    n_dim_state = len(initial_state_mean)
+    n_dim_obs = observations.shape[1]
+
+    filtered_state_means = np.zeros((n_timesteps, n_dim_state))
+    filtered_state_covariances = np.zeros((n_timesteps, n_dim_state, n_dim_state))
+
+    first_t = int(time_indices[0])
+    if state_time is None:
+        state_time = 0 if first_t == 0 else first_t - 1
+    state_time = _validate_time_index(state_time, "state_time")
+
+    # `current_*` is the filtered/prior estimate at global time `current_t`.
+    current_t = state_time
+    current_state_mean = initial_state_mean
+    current_state_covariance = initial_state_covariance
+
+    for i in range(n_timesteps):
+        t = int(time_indices[i])
+
+        if i == 0 and t == 0 and current_t == 0:
+            # Mirror `_filter`'s t == 0 branch: the time-0 prior is corrected
+            # directly with the first observation, with no transition.
+            predicted_state_mean = current_state_mean
+            predicted_state_covariance = current_state_covariance
+        else:
+            # Advance through every global slot from `current_t` to `t`.
+            # Transition `k` maps the state at time k to time k+1 and is
+            # selected from the time-varying arrays at index k, exactly as
+            # `_filter` does for its iteration t = k + 1.
+            predicted_state_mean = current_state_mean
+            predicted_state_covariance = current_state_covariance
+            for k in range(current_t, t):
+                transition_matrix = _last_dims(transition_matrices, k)
+                transition_covariance_t = _last_dims(transition_covariance, k)
+                transition_offset = _last_dims(transition_offsets, k, ndims=1)
+                predicted_state_mean, predicted_state_covariance = _filter_predict(
+                    transition_matrix,
+                    transition_covariance_t,
+                    transition_offset,
+                    predicted_state_mean,
+                    predicted_state_covariance,
+                )
+                if k + 1 < t:
+                    # Intermediate acquisition slot inside an interruption:
+                    # no observation row exists, so the prediction stands.
+                    gap_observation = _masked_observation(n_dim_obs)
+                    _, predicted_state_mean, predicted_state_covariance = (
+                        _filter_correct(
+                            _last_dims(observation_matrices, k + 1),
+                            _last_dims(observation_covariance, k + 1),
+                            _last_dims(observation_offsets, k + 1, ndims=1),
+                            predicted_state_mean,
+                            predicted_state_covariance,
+                            gap_observation,
+                        )
+                    )
+
+        observation_matrix = _last_dims(observation_matrices, t)
+        observation_covariance_t = _last_dims(observation_covariance, t)
+        observation_offset = _last_dims(observation_offsets, t, ndims=1)
+        (
+            _,
+            filtered_state_means[i],
+            filtered_state_covariances[i],
+        ) = _filter_correct(
+            observation_matrix,
+            observation_covariance_t,
+            observation_offset,
+            predicted_state_mean,
+            predicted_state_covariance,
+            observations[i],
+        )
+
+        current_t = t
+        current_state_mean = filtered_state_means[i]
+        current_state_covariance = filtered_state_covariances[i]
+
+    return (filtered_state_means, filtered_state_covariances)
 
 
 def _smooth_update(
@@ -1183,7 +1360,15 @@ class KalmanFilter:
 
         return (states, np.ma.array(observations))
 
-    def filter(self, X):
+    def filter(
+        self,
+        X,
+        start=0,
+        initial_state_mean=None,
+        initial_state_covariance=None,
+        time_indices=None,
+        t0=None,
+    ):
         r"""Apply the Kalman Filter.
 
         Apply the Kalman Filter to estimate the hidden state at time :math:`t`
@@ -1193,12 +1378,28 @@ class KalmanFilter:
         corresponding to time :math:`n_{\\text{timesteps}}-1` can be used in
         :func:`KalmanFilter.filter_update` for online updating.
 
+        For continuing a time-varying model from a batch boundary, pass
+        `start` (the global acquisition index of ``X[0]``) together with the
+        previous batch's final filtered state via `initial_state_mean` and
+        `initial_state_covariance`, or pass explicit `time_indices`.  In that
+        case the call is handled by :meth:`filter_batch` and every step stays
+        aligned with the whole-segment timeline.
+
         Parameters
         ----------
         X : [n_timesteps, n_dim_obs] array-like
             observations corresponding to times [0...n_timesteps-1].  If `X` is
             a masked array and any of `X[t]` is masked, then `X[t]` will be
             treated as a missing observation.
+        start : int, optional
+            global acquisition index of ``X[0]`` for a continuation batch;
+            defaults to ``0`` (whole segment).
+        initial_state_mean, initial_state_covariance : optional
+            state at time ``start - 1`` used to resume a continuation batch.
+        time_indices : [n_timesteps] integer array-like, optional
+            explicit global acquisition indices for the rows of `X`.
+        t0 : int, optional
+            alias for `start` (the global acquisition index of ``X[0]``).
 
         Returns
         -------
@@ -1211,6 +1412,28 @@ class KalmanFilter:
             [0...n_timesteps-1] given observations up to and including the
             current time step
         """
+        if t0 is not None:
+            if start != 0:
+                raise ValueError(
+                    "start and t0 are aliases for the same global start index; "
+                    "pass only one"
+                )
+            start = t0
+
+        if (
+            start != 0
+            or initial_state_mean is not None
+            or initial_state_covariance is not None
+            or time_indices is not None
+        ):
+            return self.filter_batch(
+                X,
+                start=start,
+                initial_state_mean=initial_state_mean,
+                initial_state_covariance=initial_state_covariance,
+                time_indices=time_indices,
+            )
+
         Z = self._parse_observations(X)
 
         (
@@ -1248,6 +1471,10 @@ class KalmanFilter:
         observation_matrix=None,
         observation_offset=None,
         observation_covariance=None,
+        time=None,
+        time_index=None,
+        t=None,
+        step=None,
     ):
         r"""Update a Kalman Filter state estimate.
 
@@ -1287,6 +1514,22 @@ class KalmanFilter:
         observation_covariance : optional, [n_dim_obs, n_dim_obs] array
             observation covariance at time t+1.  If unspecified,
             `self.observation_covariance` will be used.
+        time : optional, int
+            Global acquisition index of `observation` inside the full
+            timeline processed by :func:`KalmanFilter.filter`.  When given,
+            the time-varying parameters stored on this filter are indexed by
+            that absolute time: observation parameters are taken at `time`
+            and the transition leading into it at `time - 1` (no transition
+            is applied when `time == 0`, matching the first step of
+            :func:`KalmanFilter.filter`).  The passed
+            `filtered_state_mean`/`filtered_state_covariance` must then be
+            the estimate at `time - 1` (or the initial prior when
+            `time == 0`).  This lets a stream be split into arbitrary
+            unequal batches and resumed at any acquisition time while using
+            the same time-varying model as the whole-segment filter.
+            `time_index` and `t` are accepted as aliases.  When omitted, the
+            original per-call parameter behavior is used unchanged and
+            constant-coefficient online calls remain fully compatible.
 
         Returns
         -------
@@ -1297,6 +1540,21 @@ class KalmanFilter:
             covariance of estimate for state at time t+1 given observations
             from times [1...t+1]
         """
+        anchor = self._resolve_time_anchor(time, time_index, t, step)
+        if anchor is not None:
+            return self._filter_update_at_time(
+                filtered_state_mean,
+                filtered_state_covariance,
+                observation,
+                anchor,
+                transition_matrix=transition_matrix,
+                transition_offset=transition_offset,
+                transition_covariance=transition_covariance,
+                observation_matrix=observation_matrix,
+                observation_offset=observation_offset,
+                observation_covariance=observation_covariance,
+            )
+
         # initialize matrices
         (
             transition_matrices,
@@ -1352,6 +1610,408 @@ class KalmanFilter:
         )
 
         return (next_filtered_state_mean, next_filtered_state_covariance)
+
+    @staticmethod
+    def _resolve_time_anchor(time, time_index, t, step=None):
+        """Resolve the ``time``/``time_index``/``t``/``step`` aliases."""
+        anchors = [value for value in (time, time_index, t, step) if value is not None]
+        if len(anchors) == 0:
+            return None
+        anchor = anchors[0]
+        for other in anchors[1:]:
+            if not np.array_equal(np.asarray(anchor), np.asarray(other)):
+                raise ValueError(
+                    "time, time_index, t, and step specify conflicting "
+                    "acquisition indices: %r vs %r" % (anchor, other)
+                )
+        return _validate_time_index(anchor)
+
+    def _resolve_anchored_parameter(
+        self, explicit, canonical, global_index, ndims, name
+    ):
+        """Pick the per-step parameter for one anchored update.
+
+        An explicit per-step matrix (the usual ``filter_update`` argument) is
+        used as-is.  An explicit time-varying array with one extra leading
+        axis is sliced at `global_index`.  When nothing is passed, the
+        parameter stored on the filter is indexed at `global_index`, which
+        transparently handles both constant and time-varying models.
+        """
+        if explicit is not None:
+            explicit_array = np.asarray(explicit)
+            if len(explicit_array.shape) > ndims:
+                return _last_dims(explicit_array, global_index, ndims=ndims)
+            return _arg_or_default(explicit, canonical, ndims, name)
+        return _last_dims(canonical, global_index, ndims=ndims)
+
+    def _filter_update_at_time(
+        self,
+        filtered_state_mean,
+        filtered_state_covariance,
+        observation,
+        time,
+        transition_matrix=None,
+        transition_offset=None,
+        transition_covariance=None,
+        observation_matrix=None,
+        observation_offset=None,
+        observation_covariance=None,
+    ):
+        """One online step anchored to an absolute global acquisition index.
+
+        See :meth:`filter_update` for the meaning of `time`.  The arithmetic
+        is the same pair of :func:`_filter_predict` / :func:`_filter_correct`
+        calls used by :func:`_filter`, with parameter slices taken at the same
+        global indices, so a loop over ``time = 0..T-1`` is exactly the
+        whole-segment filter.
+        """
+        (
+            transition_matrices,
+            transition_offsets,
+            transition_cov,
+            observation_matrices,
+            observation_offsets,
+            observation_cov,
+            initial_state_mean,
+            initial_state_covariance,
+        ) = self._initialize_parameters()
+
+        observation_matrix = self._resolve_anchored_parameter(
+            observation_matrix, observation_matrices, time, 2, "observation_matrix"
+        )
+        observation_offset = self._resolve_anchored_parameter(
+            observation_offset, observation_offsets, time, 1, "observation_offset"
+        )
+        observation_covariance = self._resolve_anchored_parameter(
+            observation_covariance, observation_cov, time, 2, "observation_covariance"
+        )
+
+        # Make a masked observation if necessary
+        if observation is None:
+            n_dim_obs = observation_covariance.shape[0]
+            observation = _masked_observation(n_dim_obs)
+        else:
+            observation = np.ma.asarray(observation)
+
+        if time == 0:
+            # First acquisition of the timeline: the supplied state is the
+            # time-0 prior, exactly as in `_filter`'s t == 0 branch.
+            predicted_state_mean = filtered_state_mean
+            predicted_state_covariance = filtered_state_covariance
+        else:
+            transition_matrix = self._resolve_anchored_parameter(
+                transition_matrix,
+                transition_matrices,
+                time - 1,
+                2,
+                "transition_matrix",
+            )
+            transition_offset = self._resolve_anchored_parameter(
+                transition_offset, transition_offsets, time - 1, 1, "transition_offset"
+            )
+            transition_covariance = self._resolve_anchored_parameter(
+                transition_covariance,
+                transition_cov,
+                time - 1,
+                2,
+                "transition_covariance",
+            )
+            predicted_state_mean, predicted_state_covariance = _filter_predict(
+                transition_matrix,
+                transition_covariance,
+                transition_offset,
+                filtered_state_mean,
+                filtered_state_covariance,
+            )
+
+        (_, next_filtered_state_mean, next_filtered_state_covariance) = _filter_correct(
+            observation_matrix,
+            observation_covariance,
+            observation_offset,
+            predicted_state_mean,
+            predicted_state_covariance,
+            observation,
+        )
+
+        return (next_filtered_state_mean, next_filtered_state_covariance)
+
+    def filter_batch(
+        self,
+        X,
+        start=0,
+        initial_state_mean=None,
+        initial_state_covariance=None,
+        time_indices=None,
+        state_time=None,
+        t0=None,
+    ):
+        r"""Filter one batch of observations from a longer acquisition timeline.
+
+        Process a contiguous (or explicitly indexed) batch with the same
+        time-varying model as :func:`KalmanFilter.filter`, anchoring every
+        parameter slice to its absolute acquisition time.  Splitting a full
+        timeline into arbitrary unequal batches and passing the last
+        filtered state of each batch as `initial_state_mean` /
+        `initial_state_covariance` of the next yields, at every step, the
+        same mean and covariance as filtering the whole segment at once
+        (up to floating-point roundoff).
+
+        Parameters
+        ----------
+        X : [n_batch, n_dim_obs] array-like
+            observations belonging to this batch.  A masked array with
+            masked rows/components is handled exactly as in
+            :func:`KalmanFilter.filter`; a fully masked row is a missing
+            measurement at that acquisition time.
+        start : int, optional
+            global acquisition index of ``X[0]`` when `time_indices` is not
+            given.  Defaults to ``0``.  For a batch continuing after an
+            earlier batch ending at global time ``start - 1``, pass
+            ``start`` equal to the first global index of this batch and
+            supply the previous batch's final filtered state.
+        initial_state_mean : [n_dim_state] array-like, optional
+            state estimate at `state_time` (default ``start - 1``, or the
+            time-0 prior when `start == 0`).  Defaults to
+            `self.initial_state_mean`; a state must be supplied whenever the
+            first global index is positive.
+        initial_state_covariance : [n_dim_state, n_dim_state] array-like, \
+        optional
+            covariance matching `initial_state_mean`.
+        time_indices : [n_batch] integer array-like, optional
+            explicit strictly-increasing global acquisition index for each
+            row of `X`.  Overrides `start`.  Indices may jump (a collection
+            interruption): every transition in each gap is applied once and
+            the intervening slots are treated as missing, so model changes
+            are neither duplicated nor skipped.
+        state_time : int, optional
+            global time of the supplied `initial_state_*` estimate.  Use this
+            when threading a state whose last processed slot is not
+            immediately before the batch's first index (e.g. an interruption
+            gap straddles the batch boundary).  Defaults to
+            ``time_indices[0] - 1`` (or ``0`` for a first index of zero).
+
+        Returns
+        -------
+        filtered_state_means : [n_batch, n_dim_state]
+            filtered means aligned with the rows of `X`.
+        filtered_state_covariances : [n_batch, n_dim_state, n_dim_state] array
+            filtered covariances aligned with the rows of `X`.
+
+        See Also
+        --------
+        filter_batches : filter an ordered list of batches with automatic
+            state and anchor threading.
+        filter_update : single-step online update with an optional ``time``
+            anchor.
+        """
+        if t0 is not None:
+            if start != 0:
+                raise ValueError(
+                    "start and t0 are aliases for the same global start index; "
+                    "pass only one"
+                )
+            start = t0
+
+        Z = np.ma.atleast_2d(X)
+
+        (
+            transition_matrices,
+            transition_offsets,
+            transition_covariance,
+            observation_matrices,
+            observation_offsets,
+            observation_covariance,
+            default_initial_state_mean,
+            default_initial_state_covariance,
+        ) = self._initialize_parameters()
+
+        # Batch rows are acquisition times, so a single-row batch such as
+        # ``X[t:t+1]`` must keep its ``[1, n_dim_obs]`` orientation rather than
+        # being transposed by the one-dimensional-vector convenience heuristic
+        # used by `filter`.  Only reorient when the leading axis clearly matches
+        # the observation dimension and the trailing axis does not (e.g. a
+        # one-dimensional sequence of scalar observations).
+        n_dim_obs = np.asarray(observation_covariance).shape[-1]
+        if Z.ndim == 2 and Z.shape[1] != n_dim_obs and Z.shape[0] == n_dim_obs:
+            Z = Z.T
+
+        if time_indices is None:
+            start = _validate_time_index(start, "start")
+            indices = np.arange(start, start + Z.shape[0], dtype=np.intp)
+        else:
+            indices = _validate_time_indices(time_indices, Z.shape[0])
+            start = int(indices[0])
+
+        if state_time is not None:
+            state_time = _validate_time_index(state_time, "state_time")
+
+        if initial_state_mean is None or initial_state_covariance is None:
+            if start != 0:
+                raise ValueError(
+                    "a continuation batch starting at acquisition index %d "
+                    "requires initial_state_mean and initial_state_covariance "
+                    "from the preceding batch's final filtered state" % start
+                )
+            if initial_state_mean is None:
+                initial_state_mean = default_initial_state_mean
+            if initial_state_covariance is None:
+                initial_state_covariance = default_initial_state_covariance
+
+        initial_state_mean = array1d(initial_state_mean)
+        initial_state_covariance = array2d(initial_state_covariance)
+
+        self._validate_segment_indices(
+            indices,
+            transition_matrices,
+            observation_matrices,
+        )
+
+        return _filter_segment(
+            transition_matrices,
+            observation_matrices,
+            transition_covariance,
+            observation_covariance,
+            transition_offsets,
+            observation_offsets,
+            initial_state_mean,
+            initial_state_covariance,
+            Z,
+            indices,
+            state_time=state_time,
+        )
+
+    @staticmethod
+    def _validate_segment_indices(indices, transition_matrices, observation_matrices):
+        """Ensure global indices fit the leading time axes of the models."""
+        max_t = int(indices[-1])
+        observation_matrices = np.asarray(observation_matrices)
+        if observation_matrices.ndim == 3 and max_t >= observation_matrices.shape[0]:
+            raise ValueError(
+                "time index %d is outside the %d observation time steps"
+                % (max_t, observation_matrices.shape[0])
+            )
+        transition_matrices = np.asarray(transition_matrices)
+        # Transition arrays have one entry per interval k -> k + 1; reaching
+        # time max_t uses transition index max_t - 1 at the latest.
+        if (
+            transition_matrices.ndim == 3
+            and max_t > 0
+            and max_t > transition_matrices.shape[0]
+        ):
+            raise ValueError(
+                "time index %d requires transition index %d but the model has "
+                "only %d transition intervals"
+                % (max_t, max_t - 1, transition_matrices.shape[0])
+            )
+
+    def filter_batches(
+        self,
+        batches,
+        starts=None,
+        time_indices=None,
+        initial_state_mean=None,
+        initial_state_covariance=None,
+    ):
+        r"""Filter an ordered sequence of batches as one continuous timeline.
+
+        The batches are processed in order and the final filtered state of
+        each batch is threaded into the next, using absolute acquisition
+        indices (see :meth:`filter_batch`).  When the batches form an
+        arbitrary partition of one observation timeline, the concatenated
+        result is identical to :func:`KalmanFilter.filter` on the whole
+        segment.
+
+        Parameters
+        ----------
+        batches : iterable of [n_batch_i, n_dim_obs] array-like
+            observation batches in acquisition order.  Batches may have
+            unequal lengths.
+        starts : list of int, optional
+            global start index of every batch.  Defaults to the consecutive
+            partition ``[0, len(batch_0), len(batch_0)+len(batch_1), ...]``.
+        time_indices : list of array-like, optional
+            explicit global indices per batch; overrides `starts`.
+        initial_state_mean, initial_state_covariance : optional
+            state at time 0 used for the first batch; defaults to the filter's
+            initial distribution.
+
+        Returns
+        -------
+        filtered_state_means : [sum(n_batch_i), n_dim_state]
+            concatenated filtered means in row order.
+        filtered_state_covariances : [sum(n_batch_i), n_dim_state, n_dim_state]
+            concatenated filtered covariances in row order.
+        """
+        batches = list(batches)
+        if len(batches) == 0:
+            n_dim_state = self.n_dim_state
+            return (
+                np.zeros((0, n_dim_state)),
+                np.zeros((0, n_dim_state, n_dim_state)),
+            )
+
+        if time_indices is None:
+            if starts is None:
+                starts = []
+                offset = 0
+                for batch in batches:
+                    starts.append(offset)
+                    offset += len(np.asarray(batch))
+            else:
+                starts = list(starts)
+                if len(starts) != len(batches):
+                    raise ValueError(
+                        "starts must have one entry per batch (%d batches, %d "
+                        "starts)" % (len(batches), len(starts))
+                    )
+            index_lists = [
+                np.arange(start, start + len(np.asarray(batch)), dtype=np.intp)
+                for start, batch in zip(starts, batches)
+            ]
+        else:
+            time_indices = list(time_indices)
+            if len(time_indices) != len(batches):
+                raise ValueError(
+                    "time_indices must have one entry per batch (%d batches, "
+                    "%d index arrays)" % (len(batches), len(time_indices))
+                )
+            index_lists = [
+                _validate_time_indices(indices, np.asarray(batch).shape[0])
+                for indices, batch in zip(time_indices, batches)
+            ]
+
+        all_means = []
+        all_covariances = []
+        current_mean = initial_state_mean
+        current_covariance = initial_state_covariance
+        previous_last_time = None
+
+        for i, batch in enumerate(batches):
+            kwargs = {"time_indices": index_lists[i]}
+            if current_mean is not None:
+                kwargs["initial_state_mean"] = current_mean
+            if current_covariance is not None:
+                kwargs["initial_state_covariance"] = current_covariance
+            if previous_last_time is not None:
+                # The threaded state is the filtered estimate at the last
+                # index of the previous batch; any gap up to this batch's
+                # first index is then traversed with every model change.
+                kwargs["state_time"] = previous_last_time
+
+            means, covariances = self.filter_batch(batch, **kwargs)
+            all_means.append(means)
+            all_covariances.append(covariances)
+            current_mean = means[-1]
+            current_covariance = covariances[-1]
+            previous_last_time = int(index_lists[i][-1])
+
+        return (
+            np.concatenate(all_means, axis=0),
+            np.concatenate(all_covariances, axis=0),
+        )
+
+    # Descriptive alias for a single anchored batch/segment.
+    filter_segment = filter_batch
 
     def smooth(self, X):
         r"""Apply the Kalman Smoother.
